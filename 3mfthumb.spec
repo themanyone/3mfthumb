@@ -1,5 +1,5 @@
 Name:           3mfthumb
-Version:        1.2.4
+Version:        1.2.5
 Release:        1%{?dist}
 Summary:        Embedded 3MF thumbnail extractor for desktop file managers
 # The KDE plugin lives in its own subpackage so the Qt 6 and KIO dependencies

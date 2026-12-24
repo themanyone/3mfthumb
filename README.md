@@ -25,6 +25,12 @@ Try one of the Windows & Linux installers in [Latest Releases](https://github.co
 
 ## Changelog
 
+**1.2.5**
+
+- .glb previews show built-in base-color textures, per-vertex COLOR_0
+  colors, and KHR_materials_unlit materials.
+- Brighten default Lambert lighting 20%.
+
 **1.2.4**
 
 - Fix shading. See [Customize](#customize) below.
@@ -305,8 +311,8 @@ stays free of Qt 6 and KIO:
 `dnf install 3mfthumb-kde`.
 
 **Grab the latest package here:**
-[Download `3mfthumb-1.2.4-1.fc43.x86_64.rpm`](https://github.com/themanyone/3mfthumb/releases/latest)
-and install it with `sudo dnf install ./3mfthumb-1.2.4-1.fc43.x86_64.rpm`.
+[Download `3mfthumb-1.2.5-1.fc43.x86_64.rpm`](https://github.com/themanyone/3mfthumb/releases/latest)
+and install it with `sudo dnf install ./3mfthumb-1.2.5-1.fc43.x86_64.rpm`.
 The matching source RPM is on the same release page.
 
 `make rpm` builds the binary RPM and the source RPM locally. It downloads
@@ -332,8 +338,8 @@ Ninja is not involved.
 ## Debian / Ubuntu DEB
 
 **Grab the latest package here:**
-[Download `3mfthumb_1.2.4-1_amd64.deb`](https://github.com/themanyone/3mfthumb/releases/latest)
-and install it with `sudo apt install ./3mfthumb_1.2.4-1_amd64.deb`.
+[Download `3mfthumb_1.2.5-1_amd64.deb`](https://github.com/themanyone/3mfthumb/releases/latest)
+and install it with `sudo apt install ./3mfthumb_1.2.5-1_amd64.deb`.
 The package depends on `lib3mf1`, `libzip5`, `libcairo2` and `zlib1g`, which apt pulls in
 from the distribution. Afterwards run `rm -rf $HOME/.cache/thumbnails/*` so
 file managers regenerate previews.
