@@ -571,11 +571,100 @@ inline void materialColor(const Glb &glb, const Span &primitive, double *color) 
   }
 }
 
+/// Load one texture by index from the GLB's textures array, resolving its
+/// image source (embedded buffer view, data URI, or sibling file) and
+/// decoding it as PNG. Returns false when the texture or its image cannot be
+/// loaded.
+inline bool loadTexture(const Glb &glb, unsigned textureIndex,
+                        render::Texture &out) {
+  Span textures;
+  if (!member(glb.root(), "textures", textures) || !isArray(textures))
+    return false;
+  Cursor cursor(textures);
+  Span texture;
+  for (unsigned i = 0; cursor.nextElement(); ++i) {
+    Span entry;
+    if (!cursor.value(entry))
+      return false;
+    if (i == textureIndex) {
+      texture = entry;
+      break;
+    }
+  }
+  if (texture.empty())
+    return false;
+  Span sourceIndex;
+  if (!member(texture, "source", sourceIndex))
+    return false;
+  const unsigned source =
+      static_cast<unsigned>(std::strtod(sourceIndex.begin, nullptr));
+
+  Span images;
+  if (!member(glb.root(), "images", images) || !isArray(images))
+    return false;
+  Cursor imgCursor(images);
+  Span image;
+  for (unsigned i = 0; imgCursor.nextElement(); ++i) {
+    Span entry;
+    if (!imgCursor.value(entry))
+      return false;
+    if (i == source) {
+      image = entry;
+      break;
+    }
+  }
+  if (image.empty())
+    return false;
+
+  std::vector<uint8_t> bytes;
+  std::string uri;
+  if (stringValue(image, "uri", uri) && !uri.empty()) {
+    if (!decodeBase64(uri, bytes) && !readSibling(glb.asset, uri, bytes))
+      return false;
+  } else {
+    Span bufferViewIndex;
+    if (!member(image, "bufferView", bufferViewIndex))
+      return false;
+    const unsigned bufferView =
+        static_cast<unsigned>(std::strtod(bufferViewIndex.begin, nullptr));
+    Span views;
+    if (!member(glb.root(), "bufferViews", views) || !isArray(views))
+      return false;
+    Cursor bvCursor(views);
+    Span view;
+    for (unsigned i = 0; bvCursor.nextElement(); ++i) {
+      Span entry;
+      if (!bvCursor.value(entry))
+        return false;
+      if (i == bufferView) {
+        view = entry;
+        break;
+      }
+    }
+    if (view.empty())
+      return false;
+    const unsigned bufferIndex = index(view, "buffer");
+    const size_t byteOffset =
+        static_cast<size_t>(number(view, "byteOffset", 0));
+    const size_t byteLength =
+        static_cast<size_t>(number(view, "byteLength", 0));
+    const std::vector<uint8_t> *buffer = glb.buffer(bufferIndex);
+    if (!buffer || byteOffset + byteLength > buffer->size())
+      return false;
+    bytes.assign(buffer->data() + byteOffset,
+                 buffer->data() + byteOffset + byteLength);
+  }
+  return render::decodePNG(bytes.data(), bytes.size(), out);
+}
+
 /// One primitive's triangles in node space. Only triangle lists (mode 4)
-/// carry surfaces; other topologies are skipped.
+/// carry surfaces; other topologies are skipped. When the primitive's
+/// material carries a baseColorTexture, it is loaded once and its index is
+/// stored on each face; TEXCOORD_0 attribute values are stored per-vertex UV.
 inline void readPrimitive(const Glb &glb, const Span &primitive,
                           const render::Affine &xform,
-                          std::vector<render::Face> &faces, bool indexed) {
+                          std::vector<render::Face> &faces, bool indexed,
+                          std::vector<render::Texture> &textures) {
   Span attributes;
   Span positions;
   if (!member(primitive, "attributes", attributes) ||
@@ -600,6 +689,119 @@ inline void readPrimitive(const Glb &glb, const Span &primitive,
   const size_t orderCount = indexed ? indices.size() : vertexCount;
   double color[3];
   materialColor(glb, primitive, color);
+
+  // Read TEXCOORD_0 attribute (per-vertex UVs) when present.
+  std::vector<double> texCoords;
+  int tcComponents = 0;
+  Span texCoordSpan;
+  if (member(attributes, "TEXCOORD_0", texCoordSpan) && !texCoordSpan.empty()) {
+    readAccessor(glb, static_cast<unsigned>(std::strtod(texCoordSpan.begin, nullptr)),
+                 texCoords, tcComponents);
+  }
+
+  // Read COLOR_0 attribute (per-vertex colors) when present.
+  std::vector<double> vertexColors;
+  int vcComponents = 0;
+  Span vcSpan;
+  bool vcNormalized = false;
+  if (member(attributes, "COLOR_0", vcSpan) && !vcSpan.empty()) {
+    const unsigned vcIndex =
+        static_cast<unsigned>(std::strtod(vcSpan.begin, nullptr));
+    readAccessor(glb, vcIndex, vertexColors, vcComponents);
+    // Normalized integer color components need to be scaled to 0..1.
+    Span accessors;
+    if (member(glb.root(), "accessors", accessors) && isArray(accessors)) {
+      Cursor acCursor(accessors);
+      for (unsigned a = 0; acCursor.nextElement(); ++a) {
+        Span entry;
+        if (!acCursor.value(entry))
+          break;
+        if (a != vcIndex)
+          continue;
+        Span norm;
+        if (member(entry, "normalized", norm) && *norm.begin == 't')
+          vcNormalized = true;
+        break;
+      }
+    }
+    if (vcNormalized) {
+      double scale = 1.0;
+      Span accessors2;
+      if (member(glb.root(), "accessors", accessors2) && isArray(accessors2)) {
+        Cursor ac2(accessors2);
+        for (unsigned a = 0; ac2.nextElement(); ++a) {
+          Span entry;
+          if (!ac2.value(entry))
+            break;
+          if (a != vcIndex)
+            continue;
+          Span ct;
+          if (member(entry, "componentType", ct)) {
+            const unsigned ctype =
+                static_cast<unsigned>(std::strtod(ct.begin, nullptr));
+            if (ctype == 5120)
+              scale = 127.0;
+            else if (ctype == 5121)
+              scale = 255.0;
+            else if (ctype == 5122)
+              scale = 32767.0;
+            else if (ctype == 5123)
+              scale = 65535.0;
+          }
+          break;
+        }
+      }
+      for (auto &c : vertexColors)
+        c /= scale;
+    }
+  }
+
+  // Load the primitive's baseColorTexture once; all faces in this primitive
+  // share the same texture index.
+  int textureIndex = -1;
+  bool unlit = false;
+  Span materialSpan;
+  if (member(primitive, "material", materialSpan) && !materialSpan.empty()) {
+    const unsigned materialIndex =
+        static_cast<unsigned>(std::strtod(materialSpan.begin, nullptr));
+    Span materials;
+    if (member(glb.root(), "materials", materials) && isArray(materials)) {
+      Cursor matCursor(materials);
+      for (unsigned m = 0; matCursor.nextElement(); ++m) {
+        Span entry;
+        if (!matCursor.value(entry))
+          break;
+        if (m != materialIndex)
+          continue;
+        Span extensions;
+        if (member(entry, "extensions", extensions) && isObject(extensions)) {
+          Span unlitSpan;
+          if (member(extensions, "KHR_materials_unlit", unlitSpan) &&
+              isObject(unlitSpan))
+            unlit = true;
+        }
+        Span pbr;
+        if (member(entry, "pbrMetallicRoughness", pbr)) {
+          Span texInfo;
+          if (member(pbr, "baseColorTexture", texInfo) && isObject(texInfo)) {
+            Span texIndexSpan;
+            if (member(texInfo, "index", texIndexSpan)) {
+              const unsigned ti =
+                  static_cast<unsigned>(std::strtod(texIndexSpan.begin, nullptr));
+              render::Texture texture;
+              if (loadTexture(glb, ti, texture)) {
+                textureIndex =
+                    static_cast<int>(textures.size());
+                textures.push_back(std::move(texture));
+              }
+            }
+          }
+        }
+        break;
+      }
+    }
+  }
+
   for (size_t i = 0; i + 3 <= orderCount; i += 3) {
     render::Face face;
     bool ok = true;
@@ -611,12 +813,25 @@ inline void readPrimitive(const Glb &glb, const Span &primitive,
         break;
       }
       face.v[corner] = transform(xform, &vertices[vertex * 3]);
+      if (tcComponents >= 2 && vertex * tcComponents + 1 < texCoords.size()) {
+        face.uv[corner][0] = texCoords[vertex * tcComponents];
+        face.uv[corner][1] = texCoords[vertex * tcComponents + 1];
+        face.hasUV = true;
+      }
+      if (vcComponents >= 3 && vertex * vcComponents + 2 < vertexColors.size()) {
+        face.vc[corner][0] = vertexColors[vertex * vcComponents];
+        face.vc[corner][1] = vertexColors[vertex * vcComponents + 1];
+        face.vc[corner][2] = vertexColors[vertex * vcComponents + 2];
+        face.hasVertexColor = true;
+      }
     }
     if (!ok)
       continue;
     face.r = color[0];
     face.g = color[1];
     face.b = color[2];
+    face.textureIndex = textureIndex;
+    face.unlit = unlit;
     faces.push_back(face);
   }
 }
@@ -624,7 +839,8 @@ inline void readPrimitive(const Glb &glb, const Span &primitive,
 /// Renders a node (and its children) into ``faces``. ``parent`` is the world
 /// transform above this node.
 inline void readNode(const Glb &glb, unsigned wanted, const render::Affine &parent,
-                     std::vector<render::Face> &faces, int depth) {
+                     std::vector<render::Face> &faces,
+                     std::vector<render::Texture> &textures, int depth) {
   if (depth > 32)
     return;
   Span list;
@@ -657,7 +873,7 @@ inline void readNode(const Glb &glb, unsigned wanted, const render::Affine &pare
             Span primitive;
             if (!primitiveCursor.value(primitive))
               break;
-            readPrimitive(glb, primitive, world, faces, true);
+            readPrimitive(glb, primitive, world, faces, true, textures);
           }
         }
         break;
@@ -672,7 +888,7 @@ inline void readNode(const Glb &glb, unsigned wanted, const render::Affine &pare
         if (!childCursor.value(child))
           break;
         readNode(glb, static_cast<unsigned>(std::strtod(child.begin, nullptr)),
-                 world, faces, depth + 1);
+                 world, faces, textures, depth + 1);
       }
     }
     return;
@@ -682,7 +898,8 @@ inline void readNode(const Glb &glb, unsigned wanted, const render::Affine &pare
 /// Flattens the files' default scene into triangle soup. Assets without a
 /// declared scene are treated as the library of meshes the spec allows, so
 /// every node is visited.
-inline bool readGLB(const std::string &filename, std::vector<render::Face> &faces) {
+inline bool readGLB(const std::string &filename, std::vector<render::Face> &faces,
+                    std::vector<render::Texture> &textures) {
   FILE *file = std::fopen(filename.c_str(), "rb");
   if (!file)
     return false;
@@ -717,7 +934,7 @@ if (member(scene, "nodes", sceneNodes) && isArray(sceneNodes)) {
           if (!nodeCursor.value(node))
             break;
         readNode(glb, static_cast<unsigned>(std::strtod(node.begin, nullptr)), yUp,
-                   faces, 0);
+                   faces, textures, 0);
         }
       }
       return !faces.empty();
@@ -759,7 +976,7 @@ if (member(scene, "nodes", sceneNodes) && isArray(sceneNodes)) {
       break;
     if (i < child.size() && child[i])
       continue;
-    readNode(glb, i, yUp, faces, 0);
+    readNode(glb, i, yUp, faces, textures, 0);
   }
   return !faces.empty();
 }
@@ -773,9 +990,11 @@ inline bool renderGLBToRGBA(const std::string &filename, int size,
                             const render::ViewRotation &rotation =
                                 render::ViewRotation()) {
   std::vector<render::Face> faces;
-  if (!readGLB(filename, faces))
+  std::vector<render::Texture> textures;
+  if (!readGLB(filename, faces, textures))
     return false;
-  return render::renderFacesToRGBA(faces, size, pixels, colors, rotation);
+  return render::renderFacesToRGBA(faces, size, pixels, colors, rotation,
+                                   false, nullptr, &textures);
 }
 
 /// glTF has no package thumbnail, but exporters commonly keep a preview in

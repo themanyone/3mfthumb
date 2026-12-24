@@ -37,6 +37,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <zlib.h>
 #if defined(THREEMF_USE_DYNAMIC_BINDING) || defined(_WIN32)
 // The shell extension loads lib3mf.dll by absolute path (see
 // ThumbnailProvider.cpp), and the Windows CLI links the import library, so
@@ -56,7 +57,185 @@ struct Vertex {
 struct Face {
   Vertex v[3];
   double r, g, b;
+  double uv[3][2] = {{0, 0}, {0, 0}, {0, 0}};
+  bool hasUV = false;
+  int textureIndex = -1;
+  double vc[3][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
+  bool hasVertexColor = false;
+  bool unlit = false;
 };
+
+/// A decoded texture image, RGBA, row-major, top row first.
+struct Texture {
+  int width = 0;
+  int height = 0;
+  std::vector<uint8_t> pixels;
+};
+
+/// Minimal PNG decoder: 8-bit RGB/RGBA and palette images, non-interlaced.
+/// Uses zlib (already a project dependency) for IDAT decompression.
+inline bool decodePNG(const uint8_t *data, size_t length, Texture &out) {
+  if (length < 8 + 12 + 12)
+    return false;
+  static const uint8_t signature[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+  if (std::memcmp(data, signature, 8) != 0)
+    return false;
+
+  size_t offset = 8;
+  int width = 0, height = 0, bitDepth = 0, colorType = 0;
+  std::vector<uint8_t> palette;
+  std::vector<uint8_t> transparency;
+  std::vector<uint8_t> idat;
+
+  while (offset + 12 <= length) {
+    uint32_t chunkLength = 0;
+    std::memcpy(&chunkLength, data + offset, 4);
+    chunkLength = ((chunkLength & 0xFF) << 24) | ((chunkLength & 0xFF00) << 8) |
+                  ((chunkLength >> 8) & 0xFF00) | ((chunkLength >> 24) & 0xFF);
+    const char *chunkType = reinterpret_cast<const char *>(data + offset + 4);
+    const uint8_t *chunkData = data + offset + 8;
+    if (offset + 12 + chunkLength > length)
+      return false;
+
+    if (std::memcmp(chunkType, "IHDR", 4) == 0) {
+      if (chunkLength < 13)
+        return false;
+      width = (chunkData[0] << 24) | (chunkData[1] << 16) |
+              (chunkData[2] << 8) | chunkData[3];
+      height = (chunkData[4] << 24) | (chunkData[5] << 16) |
+               (chunkData[6] << 8) | chunkData[7];
+      bitDepth = chunkData[8];
+      colorType = chunkData[9];
+      if (bitDepth != 8 || chunkData[10] != 0 || chunkData[11] != 0 ||
+          chunkData[12] != 0)
+        return false;
+    } else if (std::memcmp(chunkType, "PLTE", 4) == 0) {
+      palette.assign(chunkData, chunkData + chunkLength);
+    } else if (std::memcmp(chunkType, "IDAT", 4) == 0) {
+      idat.insert(idat.end(), chunkData, chunkData + chunkLength);
+    } else if (std::memcmp(chunkType, "tRNS", 4) == 0) {
+      transparency.assign(chunkData, chunkData + chunkLength);
+    } else if (std::memcmp(chunkType, "IEND", 4) == 0) {
+      break;
+    }
+    offset += 12 + chunkLength;
+  }
+
+  if (width <= 0 || height <= 0 || idat.empty())
+    return false;
+
+  // Decompress IDAT with zlib.
+  uLongf decompressedSize = static_cast<uLongf>(idat.size()) * 16;
+  std::vector<uint8_t> decompressed(decompressedSize);
+  int ret =
+      uncompress(decompressed.data(), &decompressedSize, idat.data(),
+                 static_cast<uLong>(idat.size()));
+  if (ret == Z_BUF_ERROR) {
+    decompressedSize = static_cast<uLongf>(idat.size()) * 64;
+    decompressed.resize(decompressedSize);
+    ret = uncompress(decompressed.data(), &decompressedSize, idat.data(),
+                     static_cast<uLong>(idat.size()));
+  }
+  if (ret != Z_OK)
+    return false;
+  decompressed.resize(static_cast<size_t>(decompressedSize));
+
+  int bytesPerPixel = 0;
+  if (colorType == 2)
+    bytesPerPixel = 3;   // RGB
+  else if (colorType == 6)
+    bytesPerPixel = 4;   // RGBA
+  else if (colorType == 3)
+    bytesPerPixel = 1;   // palette
+  else
+    return false;
+
+  size_t stride = static_cast<size_t>(width) * bytesPerPixel;
+  std::vector<uint8_t> unfiltered(static_cast<size_t>(height) * stride, 0);
+  std::vector<uint8_t> prevRow(stride, 0);
+  size_t src = 0;
+  for (int y = 0; y < height; ++y) {
+    if (src >= decompressed.size())
+      return false;
+    uint8_t filter = decompressed[src++];
+    uint8_t *row = &unfiltered[static_cast<size_t>(y) * stride];
+    const uint8_t *bytes = &decompressed[src];
+    src += stride;
+    const uint8_t *above = prevRow.data();
+    for (size_t i = 0; i < stride; ++i) {
+      const uint8_t a = (i >= static_cast<size_t>(bytesPerPixel))
+                            ? row[i - bytesPerPixel]
+                            : 0;
+      const uint8_t b = above[i];
+      const uint8_t c = (i >= static_cast<size_t>(bytesPerPixel))
+                            ? above[i - bytesPerPixel]
+                            : 0;
+      const uint8_t value = bytes[i];
+      switch (filter) {
+      case 0:
+        row[i] = value;
+        break;
+      case 1:
+        row[i] = static_cast<uint8_t>(value + a);
+        break;
+      case 2:
+        row[i] = static_cast<uint8_t>(value + b);
+        break;
+      case 3:
+        row[i] = static_cast<uint8_t>(value + (a + b) / 2);
+        break;
+      case 4: {
+        int p = static_cast<int>(a) + static_cast<int>(b) - static_cast<int>(c);
+        int pa = std::abs(p - static_cast<int>(a));
+        int pb = std::abs(p - static_cast<int>(b));
+        int pc = std::abs(p - static_cast<int>(c));
+        uint8_t pred =
+            (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
+        row[i] = static_cast<uint8_t>(value + pred);
+        break;
+      }
+      default:
+        return false;
+      }
+    }
+    prevRow.assign(row, row + stride);
+  }
+
+  out.width = width;
+  out.height = height;
+  out.pixels.resize(static_cast<size_t>(width) * height * 4, 0);
+  for (int y = 0; y < height; ++y) {
+    const uint8_t *row = &unfiltered[static_cast<size_t>(y) * stride];
+    uint8_t *dst = &out.pixels[static_cast<size_t>(y) * width * 4];
+    if (colorType == 2) {
+      for (int x = 0; x < width; ++x) {
+        dst[0] = row[0];
+        dst[1] = row[1];
+        dst[2] = row[2];
+        dst[3] = 255;
+        row += 3;
+        dst += 4;
+      }
+    } else if (colorType == 6) {
+      std::memcpy(dst, row, static_cast<size_t>(width) * 4);
+    } else if (colorType == 3) {
+      for (int x = 0; x < width; ++x) {
+        uint8_t idx = row[x];
+        size_t palOffset = static_cast<size_t>(idx) * 3;
+        if (palOffset + 2 < palette.size()) {
+          dst[0] = palette[palOffset];
+          dst[1] = palette[palOffset + 1];
+          dst[2] = palette[palOffset + 2];
+        }
+        size_t trnsOffset = static_cast<size_t>(idx);
+        dst[3] = (trnsOffset < transparency.size()) ? transparency[trnsOffset]
+                                                    : 255;
+        dst += 4;
+      }
+    }
+  }
+  return true;
+}
 
 /// Row-major affine transform. Lib3MF stores sTransform as 4x3 (the last
 /// column is implicit), which does not map cleanly onto C arrays, so copy
@@ -369,7 +548,8 @@ inline bool renderFacesToRGBA(const std::vector<Face> &faces, int size,
                               const RenderColors &colors = RenderColors(),
                               const ViewRotation &rotation = ViewRotation(),
                               bool centerInView = false,
-                              const double *fitBounds = nullptr) {
+                              const double *fitBounds = nullptr,
+                              const std::vector<Texture> *textures = nullptr) {
   if (size <= 0 || faces.empty())
     return false;
 
@@ -529,8 +709,13 @@ inline bool renderFacesToRGBA(const std::vector<Face> &faces, int size,
   const int subSamples = 4;
   for (const auto &p : projected) {
     const Face &f = *p.face;
+    const Texture *tex = nullptr;
+    if (f.textureIndex >= 0 && textures &&
+        static_cast<size_t>(f.textureIndex) < textures->size())
+      tex = &(*textures)[static_cast<size_t>(f.textureIndex)];
     double r = f.r, g = f.g, b = f.b;
-    if (r < 0) {
+    const bool hasBaseColor = (r >= 0);
+    if (r < 0 && !f.unlit) {
       if (colors.foreground) {
         const double level = shadeForNormal(f.v[0], f.v[1], f.v[2], lightUnit);
         // Pre-shaded: the requested colour is taken as the surface colour
@@ -543,7 +728,7 @@ inline bool renderFacesToRGBA(const std::vector<Face> &faces, int size,
         g = colors.foreground[1] / 255.0 * brightness;
         b = colors.foreground[2] / 255.0 * brightness;
       } else {
-        const double shade = shadeForNormal(f.v[0], f.v[1], f.v[2], lightUnit);
+        const double shade = std::min(1.0, 1.2 * shadeForNormal(f.v[0], f.v[1], f.v[2], lightUnit));
         r = 0.62 * shade;
         g = 0.70 * shade;
         b = 0.82 * shade;
@@ -568,27 +753,67 @@ inline bool renderFacesToRGBA(const std::vector<Face> &faces, int size,
     for (int y = y0; y <= y1; ++y) {
       for (int x = x0; x <= x1; ++x) {
         int covered = 0;
+        double w0 = 0, w1 = 0, w2 = 0;
         for (int sy = 0; sy < subSamples; ++sy) {
           for (int sx = 0; sx < subSamples; ++sx) {
             const double px = x + (sx + 0.5) / subSamples;
             const double py = y + (sy + 0.5) / subSamples;
-            const double w0 = ((p.v[1].x - px) * (p.v[2].y - py) -
+            const double s0 = ((p.v[1].x - px) * (p.v[2].y - py) -
                                (p.v[2].x - px) * (p.v[1].y - py)) / area;
-            const double w1 = ((p.v[2].x - px) * (p.v[0].y - py) -
+            const double s1 = ((p.v[2].x - px) * (p.v[0].y - py) -
                                (p.v[0].x - px) * (p.v[2].y - py)) / area;
-            const double w2 = 1.0 - w0 - w1;
-            if (w0 >= 0 && w1 >= 0 && w2 >= 0)
+            const double s2 = 1.0 - s0 - s1;
+            if (s0 >= 0 && s1 >= 0 && s2 >= 0) {
               ++covered;
+              w0 += s0;
+              w1 += s1;
+              w2 += s2;
+            }
           }
         }
         if (!covered)
           continue;
+        w0 /= covered;
+        w1 /= covered;
+        w2 /= covered;
         const double alpha = static_cast<double>(covered) / (subSamples * subSamples);
         const size_t offset = static_cast<size_t>(y) * static_cast<size_t>(size) * 4 +
                               static_cast<size_t>(x) * 4;
-        buffer[offset] = buffer[offset] * (1 - alpha) + r * 255.0 * alpha;
-        buffer[offset + 1] = buffer[offset + 1] * (1 - alpha) + g * 255.0 * alpha;
-        buffer[offset + 2] = buffer[offset + 2] * (1 - alpha) + b * 255.0 * alpha;
+        double pixelR = r, pixelG = g, pixelB = b;
+        if (f.hasVertexColor) {
+          pixelR = w0 * f.vc[0][0] + w1 * f.vc[1][0] + w2 * f.vc[2][0];
+          pixelG = w0 * f.vc[0][1] + w1 * f.vc[1][1] + w2 * f.vc[2][1];
+          pixelB = w0 * f.vc[0][2] + w1 * f.vc[1][2] + w2 * f.vc[2][2];
+        }
+        if (tex && f.hasUV) {
+          const double u = w0 * f.uv[0][0] + w1 * f.uv[1][0] + w2 * f.uv[2][0];
+          const double v = w0 * f.uv[0][1] + w1 * f.uv[1][1] + w2 * f.uv[2][1];
+          const int tx =
+              std::min(std::max(static_cast<int>(u * (tex->width - 1)), 0),
+                       tex->width - 1);
+          const int ty =
+              std::min(std::max(static_cast<int>(v * (tex->height - 1)), 0),
+                       tex->height - 1);
+          const size_t toff =
+              (static_cast<size_t>(ty) * tex->width + tx) * 4;
+          const double tr = tex->pixels[toff] / 255.0;
+          const double tg = tex->pixels[toff + 1] / 255.0;
+          const double tb = tex->pixels[toff + 2] / 255.0;
+          if (hasBaseColor) {
+            pixelR = tr * r;
+            pixelG = tg * g;
+            pixelB = tb * b;
+          } else {
+            pixelR = tr;
+            pixelG = tg;
+            pixelB = tb;
+          }
+        }
+        buffer[offset] = buffer[offset] * (1 - alpha) + pixelR * 255.0 * alpha;
+        buffer[offset + 1] =
+            buffer[offset + 1] * (1 - alpha) + pixelG * 255.0 * alpha;
+        buffer[offset + 2] =
+            buffer[offset + 2] * (1 - alpha) + pixelB * 255.0 * alpha;
         buffer[offset + 3] = buffer[offset + 3] * (1 - alpha) + 255.0 * alpha;
       }
     }
