@@ -898,21 +898,12 @@ inline void readNode(const Glb &glb, unsigned wanted, const render::Affine &pare
 /// Flattens the files' default scene into triangle soup. Assets without a
 /// declared scene are treated as the library of meshes the spec allows, so
 /// every node is visited.
-inline bool readGLB(const std::string &filename, std::vector<render::Face> &faces,
-                    std::vector<render::Texture> &textures) {
-  FILE *file = std::fopen(filename.c_str(), "rb");
-  if (!file)
-    return false;
-  std::string data;
-  uint8_t chunk[65536];
-  size_t got;
-  while ((got = std::fread(chunk, 1, sizeof(chunk), file)) > 0)
-    data.append(reinterpret_cast<const char *>(chunk), got);
-  std::fclose(file);
-
-  Glb glb;
-  if (!glb.parse(data, filename))
-    return false;
+/// Flattens a glTF asset's default scene into triangle soup. Assets without
+/// a declared scene are treated as the library of meshes the spec allows, so
+/// every node is visited.
+inline bool readGltf(const Glb &glb,
+                     std::vector<render::Face> &faces,
+                     std::vector<render::Texture> &textures) {
   const Span root = glb.root();
   if (!isObject(root))
     return false;
@@ -981,6 +972,46 @@ if (member(scene, "nodes", sceneNodes) && isArray(sceneNodes)) {
   return !faces.empty();
 }
 
+/// Binary glTF: read the chunk table, then flatten the JSON document the
+/// same way readGltf does.
+inline bool readGLB(const std::string &filename, std::vector<render::Face> &faces,
+                    std::vector<render::Texture> &textures) {
+  FILE *file = std::fopen(filename.c_str(), "rb");
+  if (!file)
+    return false;
+  std::string data;
+  uint8_t chunk[65536];
+  size_t got;
+  while ((got = std::fread(chunk, 1, sizeof(chunk), file)) > 0)
+    data.append(reinterpret_cast<const char *>(chunk), got);
+  std::fclose(file);
+
+  Glb glb;
+  if (!glb.parse(data, filename))
+    return false;
+  return readGltf(glb, faces, textures);
+}
+
+/// Plain-text glTF: the whole file is the JSON document, buffers and images
+/// resolve as data URIs or files next to the asset.
+inline bool readGLTF(const std::string &filename,
+                     std::vector<render::Face> &faces,
+                     std::vector<render::Texture> &textures) {
+  FILE *file = std::fopen(filename.c_str(), "rb");
+  if (!file)
+    return false;
+  std::string data;
+  uint8_t chunk[65536];
+  size_t got;
+  while ((got = std::fread(chunk, 1, sizeof(chunk), file)) > 0)
+    data.append(reinterpret_cast<const char *>(chunk), got);
+  std::fclose(file);
+  Glb glb;
+  glb.asset = filename;
+  glb.json = data;
+  return readGltf(glb, faces, textures);
+}
+
 /// Renders a GLB file into an RGBA pixel buffer the same way renderToRGBA
 /// draws a 3MF model.
 inline bool renderGLBToRGBA(const std::string &filename, int size,
@@ -997,18 +1028,43 @@ inline bool renderGLBToRGBA(const std::string &filename, int size,
                                    false, nullptr, &textures);
 }
 
+/// Renders a plain-text glTF file into an RGBA pixel buffer the same way
+/// renderToRGBA draws a 3MF model.
+inline bool renderGLTFToRGBA(const std::string &filename, int size,
+                             std::vector<uint8_t> &pixels,
+                             const render::RenderColors &colors =
+                                 render::RenderColors(),
+                             const render::ViewRotation &rotation =
+                                 render::ViewRotation()) {
+  std::vector<render::Face> faces;
+  std::vector<render::Texture> textures;
+  if (!readGLTF(filename, faces, textures))
+    return false;
+  return render::renderFacesToRGBA(faces, size, pixels, colors, rotation,
+                                   false, nullptr, &textures);
+}
+
 /// glTF has no package thumbnail, but exporters commonly keep a preview in
 /// the root ``extras`` (as ``thumbnail``, ``preview`` or ``thumb``, either a
 /// FileNameString path or a data URI) and sometimes in ``thumbnails``.
-/// Returns the image bytes when the asset carries one.
+/// Returns the image bytes when the asset carries one. Binary .glb and
+/// plain-text .gltf are both accepted.
 inline bool embeddedThumbnail(const std::string &filename,
                               const std::string &data,
                               std::vector<uint8_t> &out) {
   Glb glb;
-  if (!glb.parse(data, filename))
-    return false;
+  Span root;
+  if (glb.parse(data, filename))
+    root = glb.root();
+  else {
+    // A plain-text .gltf: the whole file is the JSON document.
+    root.begin = data.data();
+    root.length = data.size();
+    if (!isObject(root))
+      return false;
+  }
   Span extras;
-  if (!member(glb.root(), "extras", extras))
+  if (!member(root, "extras", extras))
     return false;
   static const char *const keys[] = {"thumbnail", "preview", "thumb"};
   Span value;

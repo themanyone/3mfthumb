@@ -132,12 +132,50 @@ bool renderGLBThumbnail(const std::string &filename,
   return writePixels(outputFilename, size, pixels);
 }
 
+/// Plain-text glTF: exporters may keep a preview in the asset's extras, and
+/// the same flat-shaded renderer covers the rest.
+bool renderGLTFThumbnail(const std::string &filename,
+                         const std::string &outputFilename, int size,
+                         bool forceRender,
+                         const threemf::render::RenderColors &colors =
+                             threemf::render::RenderColors(),
+                         const threemf::render::ViewRotation &rotation =
+                             threemf::render::ViewRotation()) {
+  std::ifstream input(filename, std::ios::binary);
+  std::string data((std::istreambuf_iterator<char>(input)),
+                   std::istreambuf_iterator<char>());
+  std::vector<uint8_t> image;
+  if (!input.bad() && !forceRender &&
+      threemf::gltf::embeddedThumbnail(filename, data, image)) {
+    std::ofstream output(outputFilename, std::ios::binary);
+    output.write(reinterpret_cast<const char *>(image.data()),
+                 static_cast<std::streamsize>(image.size()));
+    return output.good();
+  }
+  std::vector<uint8_t> pixels;
+  if (!threemf::gltf::renderGLTFToRGBA(filename, size, pixels, colors, rotation))
+    return false;
+  return writePixels(outputFilename, size, pixels);
+}
+
 /// Lower-cased file extension, including the dot.
 std::string extensionOf(const std::string &filename) {
   std::string extension = fs::path(filename).extension().string();
   std::transform(extension.begin(), extension.end(), extension.begin(),
                  [](unsigned char c) { return std::tolower(c); });
   return extension;
+}
+
+/// Peek at the first bytes of ``filename`` to guess its content type,
+/// independent of the extension. The GNOME thumbnail sandbox may hand us a
+/// .3mf-named temp copy of a glTF or STL file, so extension alone is not
+/// reliable. Returns up to ``n`` bytes (possibly fewer on failure).
+static std::string fileMagic(const std::string &filename, size_t n = 4) {
+  std::ifstream input(filename, std::ios::binary);
+  std::string magic(n, '\0');
+  input.read(&magic[0], static_cast<std::streamsize>(n));
+  magic.resize(static_cast<size_t>(input.gcount()));
+  return magic;
 }
 
 /// Size group that freedesktop thumbnail caches use for an edge length.
@@ -270,7 +308,7 @@ bool splitOption(const std::string &argument, std::string &name,
 void printUsage(std::ostream &out) {
   out << "Usage: 3mfthumb [-r] [-a] [-c] [-s N] [-x DEG] [-y DEG] "
          "[-z DEG] [-f RRGGBB] [-b RRGGBB] "
-         "<file.3mf|file.stl|file.glb> [output.png]\n"
+         "<file.3mf|file.stl|file.glb|file.gltf> [output.png]\n"
          "  -r, --render      ignore the embedded preview and render the"
          " meshes\n"
          "  -a, --arrange     tightly pack 3MF build items by projected"
@@ -426,6 +464,24 @@ int main(int argc, char **argv) {
     filename = fs::path(decoded).lexically_normal().string();
     break;
   }
+  // Content-based type detection: the GNOME thumbnail sandbox may hand us a
+  // .3mf-named temp copy of a glTF or STL file, so magic bytes override the
+  // extension when they disagree.
+  const std::string magic = fileMagic(filename);
+  std::string ext = extensionOf(filename);
+  if (magic.compare(0, 4, "glTF") == 0)
+    ext = ".glb";
+  else if (magic.compare(0, 4, "PK\x03\x04", 4) == 0)
+    ext = ".3mf";
+  else if (magic.compare(0, 6, "solid ") == 0)
+    ext = ".stl";
+  else if (ext == ".3mf") {
+    // Plain-text glTF renamed to .3mf by the sandbox: sniff for a JSON
+    // object start after optional whitespace.
+    size_t first = magic.find_first_not_of(" \t\n\r");
+    if (first != std::string::npos && magic[first] == '{')
+      ext = ".gltf";
+  }
   std::string thumbnailFilename;
   if (argc > argIndex + 1)
     thumbnailFilename = argv[argIndex + 1];
@@ -475,7 +531,7 @@ int main(int argc, char **argv) {
     // may hand over a bare path or a URI, for any file: report what was
     // opened, because "could not render" alone sends people to the wrong
     // place when the path is wrong.
-    if (extensionOf(filename) == ".stl") {
+    if (ext == ".stl") {
       if (writeFilename.empty())
         return 0;
       if (!renderSTLThumbnail(filename, writeFilename, size, colors,
@@ -489,15 +545,20 @@ int main(int argc, char **argv) {
       copyToCache();
       return 0;
     }
-    // glTF has no Lib3MF reader either: use an embedded preview when the
-    // asset carries one, and render the scene otherwise.
-    if (extensionOf(filename) == ".glb") {
+    // glTF has no Lib3MF reader either: binary .glb and plain-text .gltf
+    // both use an embedded preview when the asset carries one, and render
+    // the scene otherwise.
+    if (ext == ".glb" || ext == ".gltf") {
       if (writeFilename.empty())
         return 0;
-      if (renderGLBThumbnail(filename, writeFilename, size, forceRender,
-                             colors, rotation)) {
+      bool rendered = ext == ".glb"
+          ? renderGLBThumbnail(filename, writeFilename, size, forceRender,
+                               colors, rotation)
+          : renderGLTFThumbnail(filename, writeFilename, size, forceRender,
+                                colors, rotation);
+      if (rendered)
         copyToCache();
-      } else {
+      else {
         std::error_code code;
         if (!fs::exists(filename, code))
           std::cerr << "3mfthumb: no such file: " << filename << std::endl;

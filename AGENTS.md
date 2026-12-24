@@ -98,7 +98,7 @@ sample and inspect the output (`file out.png`, `identify -format '%[fx:mean]'`).
 ## CLI contract
 
 `3mfthumb [-r] [-a] [-c] [-s N] [-x DEG] [-y DEG] [-z DEG] [-f RRGGBB] [-b RRGGBB]
-<file.3mf|file.stl> [output.png]`
+<file.3mf|file.stl|file.glb|file.gltf> [output.png]`
 
 - Options come before the filenames; `--` ends them. Unknown options print an
   error and return `1`.
@@ -114,7 +114,7 @@ sample and inspect the output (`file out.png`, `identify -format '%[fx:mean]'`).
   bounds. It ignores saved translations, retains each item's rotation/scale,
   uses an orthographic fit focused on the main silhouette coverage, and only
   changes rendered images: an embedded preview still wins unless `-r` is also
-  given. It has no effect on STL or GLB inputs.
+  given. It has no effect on STL, GLB or glTF inputs.
 - `-c/--cache` additionally writes the freedesktop thumbnail cache entry:
   `<md5 of "file://<absolute path>">.png` under `$XDG_CACHE_HOME/thumbnails`
   (or `~/.cache/thumbnails`), in the `normal` (<=128), `large` (<=256) or
@@ -155,6 +155,13 @@ sample and inspect the output (`file out.png`, `identify -format '%[fx:mean]'`).
   Lib3MF entirely, and always renders (`-r` is implicit).
 - `.glb` input also bypasses Lib3MF: a preview in the asset's `extras` wins
   (unless `-r`), otherwise the scene is rendered by `win-shellext/gltf.h`.
+- Plain-text `.gltf` input is handled the same way: the embedded preview in
+  the asset's `extras` wins (unless `-r`), otherwise the scene is rendered by
+  `win-shellext/gltf.h`.
+- File type is detected by content magic, not only by extension: the GNOME
+  thumbnail sandbox may rename a `.gltf` or `.glb` to a `.3mf`-named temp
+  copy, so `glTF`, `solid ` and `PK\x03\x04` magic override `.3mf`/`.stl`
+  guessing. Plain-text glTF detected via a leading `{` in its first bytes.
 - Errors go to stderr prefixed with `3mfthumb: `.
 
 **Gotcha:** exit code `0` does not imply an output file was written (a 3MF
@@ -177,7 +184,10 @@ out:
    verbatim, else `threemf::gltf::renderGLBToRGBA()` (GLB chunks -> JSON
    members -> accessors -> node transforms -> `Face`s) ->
    `renderFacesToRGBA()`. Returns early; Lib3MF is never loaded.
-4. Otherwise `Lib3MF::CWrapper::loadLibrary()` (the **implicit** API,
+4. `.gltf` -> `renderGLTFThumbnail()`: same as `.glb`, but the whole file is
+   the JSON document; buffers and images resolve as data URIs or files next
+   to the asset. Returns early; Lib3MF is never loaded.
+5. Otherwise `Lib3MF::CWrapper::loadLibrary()` (the **implicit** API,
    `lib3mf_implicit.hpp`, resolves symbols at runtime), `CreateModel()`,
    `QueryReader("3mf")->ReadFromFile()`, then
    `HasPackageThumbnailAttachment()`/`GetPackageThumbnailAttachment()` and
@@ -236,6 +246,10 @@ end-to-end samples.
   binds it as `/tmp/gnome-desktop-file-to-thumbnail.3mf`, and resolves
   `argv[0]` through the caller's `PATH`. No `.thumbnailer` key disables it.
   Reproduce with `bwrap --ro-bind /usr /usr ... --unshare-all 3mfthumb <file> /tmp/o.png`.
+  **The sandbox does not copy sibling files** (e.g. a `.gltf`'s `.bin` buffers
+  or images), so plain-text glTF that references external buffers cannot render
+  inside it; `.glb` (embedded buffers) and STL work fine. Content magic is used
+  to detect the type despite the `.3mf` temp name.
 - **Nautilus thumbnails are unreliable to debug in-process**: GIO refuses to
   spawn thumbnailers without a registered application (`Failed to register:
   Timeout was reached`). Only a real desktop session is authoritative: wipe
